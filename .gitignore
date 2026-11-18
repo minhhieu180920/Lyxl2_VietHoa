@@ -1,0 +1,13 @@
+# Build outputs & temp files
+*.apk
+*.dex
+*.jar.bak
+temp/
+build/
+lyxl_ci_build/
+__pycache__/
+*.pyc
+
+# OS metadata
+.DS_Store
+Thumbs.db

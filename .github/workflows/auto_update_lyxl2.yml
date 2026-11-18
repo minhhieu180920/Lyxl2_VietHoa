@@ -1,0 +1,161 @@
+name: Lyxl2 Auto Update & Vietnamese Build
+
+on:
+  schedule:
+    # Thứ 5 hàng tuần: kiểm tra mỗi 2 tiếng trong khung giờ phát hành (01:00 đến 15:00 UTC = 08:00 đến 22:00 VN)
+    - cron: '0 1,3,5,7,9,11,13,15 * * 4'
+    # Các ngày khác: kiểm tra 1 lần mỗi ngày vào 03:00 UTC (10:00 sáng VN) đề phòng hotfix
+    - cron: '0 3 * * 0,1,2,3,5,6'
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: 'Bắt buộc tải lại và build bản mới (bỏ qua kiểm tra ETag)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-update-lyxl2
+  cancel-in-progress: false
+
+jobs:
+  check-and-build:
+    name: Kiểm tra cập nhật & Tự động Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout mã nguồn
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Thiết lập Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Thiết lập Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Kiểm tra máy chủ Tencent CDN
+        id: check_update
+        run: |
+          DOWNLOAD_URL="https://scwl-1251129685.cos.ap-shanghai.myqcloud.com/lyxl2/Android/Lyxl2.apk"
+          echo "Kiểm tra phiên bản tại: $DOWNLOAD_URL"
+          
+          HEADERS=$(curl -sI --connect-timeout 15 --max-time 30 "$DOWNLOAD_URL")
+          REMOTE_ETAG=$(echo "$HEADERS" | grep -i '^etag:' | tr -d '\r' | awk -F': ' '{print $2}' | tr -d '"')
+          REMOTE_LEN=$(echo "$HEADERS" | grep -i '^content-length:' | tr -d '\r' | awk -F': ' '{print $2}')
+          REMOTE_DATE=$(echo "$HEADERS" | grep -i '^last-modified:' | tr -d '\r' | awk -F': ' '{print $2}')
+          
+          echo "Remote ETag: $REMOTE_ETAG"
+          echo "Remote Content-Length: $REMOTE_LEN bytes"
+          echo "Remote Last-Modified: $REMOTE_DATE"
+          
+          LOCAL_ETAG=""
+          if [ -f current_etag.txt ]; then
+            LOCAL_ETAG=$(cat current_etag.txt | tr -d '\r\n"')
+          fi
+          echo "Local Cached ETag: $LOCAL_ETAG"
+
+          FORCE="${{ github.event.inputs.force_build }}"
+          if [ "$FORCE" = "true" ] || [ "$REMOTE_ETAG" != "$LOCAL_ETAG" ]; then
+            echo "===> PHÁT HIỆN BẢN MỚI HOẶC YÊU CẦU BUILD LẠI!"
+            echo "has_update=true" >> $GITHUB_OUTPUT
+            echo "new_etag=$REMOTE_ETAG" >> $GITHUB_OUTPUT
+            echo "remote_len=$REMOTE_LEN" >> $GITHUB_OUTPUT
+            echo "remote_date=$REMOTE_DATE" >> $GITHUB_OUTPUT
+            
+            BUILD_TAG="v$(date +'%Y.%m.%d')-$(date +'%H%M')"
+            BUILD_DATE="$(date +'%d/%m/%Y %H:%M')"
+            echo "build_tag=$BUILD_TAG" >> $GITHUB_OUTPUT
+            echo "build_date=$BUILD_DATE" >> $GITHUB_OUTPUT
+          else
+            echo "===> Game chưa có cập nhật mới. Bản hiện tại là mới nhất."
+            echo "has_update=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Tải bản gốc Lyxl2.apk mới nhất
+        if: steps.check_update.outputs.has_update == 'true'
+        run: |
+          DOWNLOAD_URL="https://scwl-1251129685.cos.ap-shanghai.myqcloud.com/lyxl2/Android/Lyxl2.apk"
+          echo "Đang tải Lyxl2.apk từ Tencent Cloud COS..."
+          curl -fL --progress-bar -o Lyxl2.apk "$DOWNLOAD_URL"
+          
+          FILE_SIZE=$(stat -c%s Lyxl2.apk 2>/dev/null || stat -f%z Lyxl2.apk)
+          echo "Tải hoàn tất: $FILE_SIZE bytes"
+          if [ "$FILE_SIZE" -lt 100000000 ]; then
+            echo "Lỗi: File tải về không đủ kích thước chuẩn (>100MB)!"
+            exit 1
+          fi
+
+      - name: Dịch Việt hóa & Ký số APK
+        if: steps.check_update.outputs.has_update == 'true'
+        run: |
+          NEW_ETAG="${{ steps.check_update.outputs.new_etag }}"
+          if [ -n "$NEW_ETAG" ]; then
+            echo "$NEW_ETAG" > current_etag.txt
+          fi
+          python scripts/build_lyxl2_ci.py \
+            --input Lyxl2.apk \
+            --output Lyxl2_VietHoa.apk \
+            --dict viet_dict_nvda.dat \
+            --tools tools \
+            --build-dir lyxl_ci_build
+          
+          if [ ! -f Lyxl2_VietHoa.apk ]; then
+            echo "Lỗi: Build thất bại, không tìm thấy Lyxl2_VietHoa.apk!"
+            exit 1
+          fi
+          
+          OUT_SIZE=$(stat -c%s Lyxl2_VietHoa.apk 2>/dev/null || stat -f%z Lyxl2_VietHoa.apk)
+          echo "Build thành công! Dung lượng: $OUT_SIZE bytes"
+          
+          SHA256=$(sha256sum Lyxl2_VietHoa.apk | awk '{print $1}')
+          echo "SHA256: $SHA256"
+          echo "sha256=$SHA256" >> $GITHUB_ENV
+          echo "out_size=$OUT_SIZE" >> $GITHUB_ENV
+
+      - name: Cập nhật current_etag.txt vào kho mã nguồn
+        if: steps.check_update.outputs.has_update == 'true'
+        run: |
+          NEW_ETAG="${{ steps.check_update.outputs.new_etag }}"
+          if [ -n "$NEW_ETAG" ]; then
+            echo "$NEW_ETAG" > current_etag.txt
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add current_etag.txt
+            git commit -m "Tự động cập nhật ETag: $NEW_ETAG [skip ci]" || echo "Không có thay đổi để commit"
+            git push
+          fi
+
+      - name: Phát hành bản Release lên GitHub
+        if: steps.check_update.outputs.has_update == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.check_update.outputs.build_tag }}
+          name: Bản Việt hóa Lyxl2 (${{ steps.check_update.outputs.build_date }})
+          body: |
+            ## 🎮 Linh Du Tiên Lữ 2 (Lyxl2) - Bản Tự Động Việt Hóa
+            - **Thời gian tạo:** ${{ steps.check_update.outputs.build_date }} (Giờ VN)
+            - **Tập tin cài đặt:** `Lyxl2_VietHoa.apk`
+            - **Dung lượng APK:** ${{ env.out_size }} bytes
+            - **Mã kiểm tra SHA256:** `${{ env.sha256 }}`
+            - **ETag máy chủ gốc:** `${{ steps.check_update.outputs.new_etag }}`
+            - **Thời gian gốc:** `${{ steps.check_update.outputs.remote_date }}`
+
+            ---
+            ### 📱 Cách cập nhật 1 chạm trên Android (Khuyên dùng):
+            1. Cài app **Obtainium** trên điện thoại Android (hỗ trợ tiếp cận TalkBack cực tốt).
+            2. Thêm đường dẫn GitHub của kho lưu trữ này vào Obtainium.
+            3. Mỗi khi con bot này build xong bản mới, Obtainium sẽ báo chuông -> Bạn chỉ cần chạm **Cập nhật (Update)** là xong!
+          files: Lyxl2_VietHoa.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
