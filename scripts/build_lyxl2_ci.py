@@ -3073,13 +3073,21 @@ def step5_package_and_sign(new_dex):
                 with open(etag_file, "rb") as ef:
                     zout.writestr("assets/current_etag.txt", ef.read().strip())
             
-    # Sign with uber-apk-signer in-place
+    # Sign with uber-apk-signer in-place using fixed release.keystore
+    keystore_path = os.path.join(TOOLS_DIR, "release.keystore")
     sign_cmd = [
         JAVA_EXE, "-jar", SIGNER_JAR,
         "-a", temp_apk,
         "--overwrite",
         "--allowResign"
     ]
+    if os.path.exists(keystore_path):
+        sign_cmd.extend([
+            "--ks", keystore_path,
+            "--ksAlias", "androiddebugkey",
+            "--ksPass", "android",
+            "--ksKeyPass", "android"
+        ])
     res = subprocess.run(sign_cmd, capture_output=True, text=True, errors="replace")
     if res.returncode != 0:
         print("Lỗi Ký APK:", res.stderr)

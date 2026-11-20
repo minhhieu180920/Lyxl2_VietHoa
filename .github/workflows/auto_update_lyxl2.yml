@@ -1,6 +1,14 @@
 name: Lyxl2 Auto Update & Vietnamese Build
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'tools/release.keystore'
+      - 'scripts/**'
+      - 'viet_dict_nvda.dat'
+      - '.github/workflows/auto_update_lyxl2.yml'
   schedule:
     # Thứ 5 hàng tuần: kiểm tra mỗi 2 tiếng trong khung giờ phát hành (01:00 đến 15:00 UTC = 08:00 đến 22:00 VN)
     - cron: '0 1,3,5,7,9,11,13,15 * * 4'
@@ -66,7 +74,8 @@ jobs:
           echo "Local Cached ETag: $LOCAL_ETAG"
 
           FORCE="${{ github.event.inputs.force_build }}"
-          if [ "$FORCE" = "true" ] || [ "$REMOTE_ETAG" != "$LOCAL_ETAG" ]; then
+          IS_PUSH="${{ github.event_name == 'push' }}"
+          if [ "$FORCE" = "true" ] || [ "$IS_PUSH" = "true" ] || [ "$REMOTE_ETAG" != "$LOCAL_ETAG" ]; then
             echo "===> PHÁT HIỆN BẢN MỚI HOẶC YÊU CẦU BUILD LẠI!"
             echo "has_update=true" >> $GITHUB_OUTPUT
             echo "new_etag=$REMOTE_ETAG" >> $GITHUB_OUTPUT
