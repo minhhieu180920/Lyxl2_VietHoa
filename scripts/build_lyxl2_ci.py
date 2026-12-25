@@ -122,13 +122,22 @@ def step2_compile_vietnamese_translator():
             f.write(code)
 
     # Android stubs
+    write_java("android/content/pm/PackageManager.java", """package android.content.pm;
+public abstract class PackageManager {
+    public boolean canRequestPackageInstalls() { return true; }
+}""")
+
     write_java("android/content/Context.java", """package android.content;
+import android.content.pm.PackageManager;
 import android.content.res.AssetManager;
 import java.io.File;
 public abstract class Context {
     public abstract AssetManager getAssets();
     public abstract File getCacheDir();
+    public abstract File getFilesDir();
     public abstract File getExternalCacheDir();
+    public abstract PackageManager getPackageManager();
+    public abstract String getPackageName();
     public abstract void startActivity(Intent intent);
 }""")
 
@@ -154,8 +163,10 @@ public class Intent {
     public static final int FLAG_ACTIVITY_NEW_TASK = 268435456;
     public static final int FLAG_GRANT_READ_URI_PERMISSION = 1;
     public Intent(String action) {}
+    public Intent(String action, Uri uri) {}
     public Intent setFlags(int flags) { return this; }
     public Intent addFlags(int flags) { return this; }
+    public Intent setData(Uri data) { return this; }
     public Intent setDataAndType(Uri data, String type) { return this; }
 }""")
 
@@ -163,17 +174,23 @@ public class Intent {
 import java.io.File;
 public abstract class Uri {
     public static Uri fromFile(File file) { return null; }
+    public static Uri parse(String uriString) { return null; }
 }""")
 
     write_java("android/app/Activity.java", """package android.app;
 import android.content.Context;
+import android.content.pm.PackageManager;
 import android.content.res.AssetManager;
 public class Activity extends Context {
     public AssetManager getAssets() { return null; }
     public java.io.File getCacheDir() { return null; }
+    public java.io.File getFilesDir() { return null; }
     public java.io.File getExternalCacheDir() { return null; }
+    public PackageManager getPackageManager() { return null; }
+    public String getPackageName() { return null; }
     public void startActivity(android.content.Intent intent) {}
     public void runOnUiThread(Runnable action) {}
+    public boolean isFinishing() { return false; }
 }""")
 
     write_java("android/content/DialogInterface.java", """package android.content;
@@ -219,7 +236,7 @@ public class ProgressDialog extends AlertDialog {
     write_java("android/os/Build.java", """package android.os;
 public class Build {
     public static class VERSION {
-        public static final int SDK_INT = 29;
+        public static final int SDK_INT = Integer.parseInt("29");
     }
 }""")
 
@@ -232,14 +249,17 @@ import android.app.ProgressDialog;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.util.Log;
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.HashMap;
@@ -249,6 +269,8 @@ public class VietnameseTranslator {
     private static final String TAG = "VietnameseTranslator";
     private static volatile boolean sInitialized = false;
     private static volatile boolean sReady = false;
+    private static volatile boolean sDownloading = false;
+    private static volatile Activity sCurrentActivity = null;
     private static final ConcurrentHashMap<String, String> sCache = new ConcurrentHashMap<String, String>(8192);
     private static final HashMap<String, String> sDict = new HashMap<String, String>(400000, 0.75f);
     private static volatile int sMaxWordLen = 500;
@@ -257,8 +279,13 @@ public class VietnameseTranslator {
     private static final String REPO_NAME = "Lyxl2_VietHoa";
     private static final String ETAG_URL = "https://raw.githubusercontent.com/" + REPO_OWNER + "/" + REPO_NAME + "/main/current_etag.txt";
     private static final String APK_DOWNLOAD_URL = "https://github.com/" + REPO_OWNER + "/" + REPO_NAME + "/releases/latest/download/Lyxl2_VietHoa.apk";
+    private static final String UPDATE_APK_NAME = "Lyxl2_VietHoa_update.apk";
+    private static final String UPDATE_ETAG_NAME = "Lyxl2_VietHoa_update.etag";
 
     public static synchronized void init(final Context context) {
+        if (context instanceof Activity) {
+            sCurrentActivity = (Activity) context;
+        }
         if (sInitialized) return;
         sInitialized = true;
         if (context == null) return;
@@ -300,71 +327,219 @@ public class VietnameseTranslator {
                 }
 
                 if (context instanceof Activity) {
-                    checkUpdate((Activity) context);
+                    checkUpdate((Activity) context, false);
                 }
             }
         }).start();
     }
 
-    private static void checkUpdate(final Activity activity) {
-        try {
-            String localEtag = "";
+    public static int onChineseUpdaterIntercepted(final String chineseApkPath, final Object activityObj) {
+        Log.w(TAG, "Chan bo cai APK tieng Trung goc: " + chineseApkPath);
+        if (chineseApkPath != null && !chineseApkPath.isEmpty()) {
             try {
-                InputStream is = activity.getAssets().open("current_etag.txt");
-                BufferedReader r = new BufferedReader(new InputStreamReader(is, "UTF-8"));
-                localEtag = r.readLine();
-                r.close();
-                if (localEtag != null) localEtag = localEtag.trim().replace((char)34 + "", "");
-            } catch (Exception e) {
-                Log.w(TAG, "Chua co current_etag.txt trong assets");
+                File cnFile = new File(chineseApkPath);
+                if (cnFile.exists()) {
+                    cnFile.delete();
+                }
+            } catch (Exception ignored) {}
+        }
+        final Activity act = (activityObj instanceof Activity) ? (Activity) activityObj : sCurrentActivity;
+        if (act == null) return 0;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                checkUpdate(act, true);
             }
+        }).start();
+        return 0;
+    }
 
-            URL url = new URL(ETAG_URL);
+    private static File getUpdateStorageDir(Activity activity) {
+        File dir = activity.getCacheDir();
+        if (dir == null) dir = activity.getFilesDir();
+        if (dir != null && !dir.exists()) dir.mkdirs();
+        return dir;
+    }
+
+    private static String readLocalAssetEtag(Activity activity) {
+        try {
+            InputStream is = activity.getAssets().open("current_etag.txt");
+            BufferedReader r = new BufferedReader(new InputStreamReader(is, "UTF-8"));
+            String line = r.readLine();
+            r.close();
+            if (line != null) return line.trim().replace((char)34 + "", "");
+        } catch (Exception e) {
+            Log.w(TAG, "Chua co current_etag.txt trong assets");
+        }
+        return "";
+    }
+
+    private static String readSmallTextFile(File f) {
+        if (f == null || !f.exists()) return "";
+        BufferedReader r = null;
+        try {
+            r = new BufferedReader(new InputStreamReader(new FileInputStream(f), "UTF-8"));
+            String line = r.readLine();
+            if (line != null) return line.trim().replace((char)34 + "", "");
+        } catch (Exception ignored) {
+        } finally {
+            if (r != null) {
+                try { r.close(); } catch (Exception ignored) {}
+            }
+        }
+        return "";
+    }
+
+    private static void writeSmallTextFile(File f, String content) {
+        FileOutputStream fos = null;
+        try {
+            fos = new FileOutputStream(f);
+            fos.write(content.getBytes("UTF-8"));
+            fos.flush();
+        } catch (Exception ignored) {
+        } finally {
+            if (fos != null) {
+                try { fos.close(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private static boolean isValidApkFile(File f) {
+        if (f == null || !f.exists() || !f.isFile()) return false;
+        long len = f.length();
+        if (len < 100L * 1024L * 1024L) return false;
+        RandomAccessFile raf = null;
+        try {
+            raf = new RandomAccessFile(f, "r");
+            byte[] head = new byte[4];
+            raf.readFully(head);
+            if (head[0] != 0x50 || head[1] != 0x4B || head[2] != 0x03 || head[3] != 0x04) {
+                return false;
+            }
+            long tailSize = Math.min(len, 65558L);
+            byte[] tail = new byte[(int) tailSize];
+            raf.seek(len - tailSize);
+            raf.readFully(tail);
+            for (int i = tail.length - 22; i >= 0; i--) {
+                if (tail[i] == 0x50 && tail[i + 1] == 0x4B && tail[i + 2] == 0x05 && tail[i + 3] == 0x06) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            if (raf != null) {
+                try { raf.close(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private static void cleanupOldUpdateCache(Activity activity, String localEtag) {
+        try {
+            File extCache = activity.getExternalCacheDir();
+            if (extCache != null) {
+                File oldExt = new File(extCache, "Lyxl2_VietHoa.apk");
+                if (oldExt.exists()) oldExt.delete();
+            }
+            File dir = getUpdateStorageDir(activity);
+            if (dir != null && localEtag != null && !localEtag.isEmpty()) {
+                File etagFile = new File(dir, UPDATE_ETAG_NAME);
+                String cachedEtag = readSmallTextFile(etagFile);
+                if (localEtag.equals(cachedEtag)) {
+                    File apkFile = new File(dir, UPDATE_APK_NAME);
+                    if (apkFile.exists()) apkFile.delete();
+                    etagFile.delete();
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private static void checkUpdate(final Activity activity, final boolean fromIntercept) {
+        try {
+            final String localEtag = readLocalAssetEtag(activity);
+            cleanupOldUpdateCache(activity, localEtag);
+
+            URL url = new URL(ETAG_URL + "?t=" + System.currentTimeMillis());
             HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-            conn.setConnectTimeout(8000);
-            conn.setReadTimeout(8000);
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(10000);
             conn.setRequestMethod("GET");
             conn.setUseCaches(false);
+            conn.setRequestProperty("Cache-Control", "no-cache");
             if (conn.getResponseCode() != 200) {
                 conn.disconnect();
                 return;
             }
 
             BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"));
-            String remoteEtag = reader.readLine();
+            String remoteLine = reader.readLine();
             reader.close();
             conn.disconnect();
 
-            if (remoteEtag == null) return;
-            remoteEtag = remoteEtag.trim().replace((char)34 + "", "");
+            final String remoteEtag = (remoteLine == null) ? "" : remoteLine.trim().replace((char)34 + "", "");
 
             if (remoteEtag.isEmpty() || remoteEtag.equals(localEtag)) {
                 Log.i(TAG, "Game la ban moi nhat: " + localEtag);
+                if (fromIntercept) {
+                    activity.runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                AlertDialog.Builder b = new AlertDialog.Builder(activity);
+                                b.setTitle("Đang đóng gói bản Việt hóa mới");
+                                b.setMessage("Máy chủ game gốc vừa ra phiên bản mới. Hệ thống GitHub đang tự động dịch và đóng gói bản Việt hóa (thường mất khoảng 5 - 15 phút)." + (char)10 + (char)10 + "Game đã tự động chặn cài gói tiếng Trung gốc để tránh lỗi xung đột chữ ký. Bạn vui lòng đợi ít phút rồi mở lại game để cập nhật nhé!");
+                                b.setPositiveButton("Đã hiểu", null);
+                                b.show();
+                            } catch (Exception ignored) {}
+                        }
+                    });
+                }
                 return;
             }
+
+            File dir = getUpdateStorageDir(activity);
+            final File cachedApk = new File(dir, UPDATE_APK_NAME);
+            final File cachedEtagFile = new File(dir, UPDATE_ETAG_NAME);
+            final boolean alreadyDownloaded = remoteEtag.equals(readSmallTextFile(cachedEtagFile)) && isValidApkFile(cachedApk);
 
             activity.runOnUiThread(new Runnable() {
                 @Override
                 public void run() {
                     try {
+                        if (sDownloading) return;
                         AlertDialog.Builder builder = new AlertDialog.Builder(activity);
                         builder.setTitle("Cập nhật Linh Du Tiên Lữ 2");
-                        builder.setMessage("Đã có bản cập nhật Việt hóa mới!" + (char)10 + (char)10 + "Bạn có muốn tải về và cài đặt ngay không?");
-                        builder.setCancelable(false);
-                        builder.setPositiveButton("Xác nhận", new DialogInterface.OnClickListener() {
-                            @Override
-                            public void onClick(DialogInterface dialog, int which) {
-                                startDownloadAndInstall(activity);
-                            }
-                        });
-                        builder.setNegativeButton("Để sau", new DialogInterface.OnClickListener() {
-                            @Override
-                            public void onClick(DialogInterface dialog, int which) {
-                                dialog.dismiss();
-                            }
-                        });
-                        AlertDialog dialog = builder.create();
-                        dialog.show();
+                        if (alreadyDownloaded) {
+                            builder.setMessage("Bản cập nhật Việt hóa mới nhất đã tải sẵn trên máy!" + (char)10 + (char)10 + "Bấm 'Cài đặt ngay' để cập nhật mà không cần tải lại.");
+                            builder.setCancelable(false);
+                            builder.setPositiveButton("Cài đặt ngay", new DialogInterface.OnClickListener() {
+                                @Override
+                                public void onClick(DialogInterface dialog, int which) {
+                                    promptOrRunInstall(activity, cachedApk);
+                                }
+                            });
+                            builder.setNegativeButton("Để sau", null);
+                        } else {
+                            String msg = fromIntercept
+                                ? ("Đã chặn gói cập nhật tiếng Trung gốc (tránh lỗi chữ ký) và tìm thấy bản Việt hóa mới nhất trên GitHub!" + (char)10 + (char)10 + "Bấm 'Tải & Cài đặt' để cập nhật bản Việt hóa chuẩn.")
+                                : ("Đã có bản cập nhật Việt hóa mới!" + (char)10 + (char)10 + "Bạn có muốn tải về và cài đặt ngay không?");
+                            builder.setMessage(msg);
+                            builder.setCancelable(false);
+                            builder.setPositiveButton(fromIntercept ? "Tải & Cài đặt" : "Xác nhận", new DialogInterface.OnClickListener() {
+                                @Override
+                                public void onClick(DialogInterface dialog, int which) {
+                                    startDownloadAndInstall(activity, remoteEtag);
+                                }
+                            });
+                            builder.setNegativeButton("Để sau", new DialogInterface.OnClickListener() {
+                                @Override
+                                public void onClick(DialogInterface dialog, int which) {
+                                    dialog.dismiss();
+                                }
+                            });
+                        }
+                        builder.show();
                     } catch (Exception e) {
                         Log.e(TAG, "Loi khi hien hop thoai: " + e.getMessage());
                     }
@@ -375,10 +550,13 @@ public class VietnameseTranslator {
         }
     }
 
-    private static void startDownloadAndInstall(final Activity activity) {
+    private static void startDownloadAndInstall(final Activity activity, final String targetEtag) {
+        if (sDownloading) return;
+        sDownloading = true;
+
         final ProgressDialog progressDialog = new ProgressDialog(activity);
-        progressDialog.setTitle("Đang tải cập nhật");
-        progressDialog.setMessage("Đang tải file cài đặt Việt hóa mới...");
+        progressDialog.setTitle("Đang tải cập nhật Việt hóa");
+        progressDialog.setMessage("Đang kết nối máy chủ GitHub...");
         progressDialog.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
         progressDialog.setIndeterminate(false);
         progressDialog.setMax(100);
@@ -388,105 +566,289 @@ public class VietnameseTranslator {
         new Thread(new Runnable() {
             @Override
             public void run() {
-                File outFile = null;
+                File partFile = null;
+                HttpURLConnection conn = null;
+                InputStream in = null;
+                FileOutputStream out = null;
                 try {
-                    URL url = new URL(APK_DOWNLOAD_URL);
-                    HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-                    conn.setInstanceFollowRedirects(true);
-                    conn.setConnectTimeout(15000);
-                    conn.setReadTimeout(30000);
-
-                    int status = conn.getResponseCode();
-                    if (status == HttpURLConnection.HTTP_MOVED_TEMP || status == HttpURLConnection.HTTP_MOVED_PERM || status == 307 || status == 308) {
-                        String newUrl = conn.getHeaderField("Location");
-                        conn.disconnect();
-                        conn = (HttpURLConnection) new URL(newUrl).openConnection();
-                        conn.setConnectTimeout(15000);
-                        conn.setReadTimeout(30000);
+                    File dir = getUpdateStorageDir(activity);
+                    if (dir == null) {
+                        throw new Exception("Không truy cập được bộ nhớ đệm của ứng dụng.");
+                    }
+                    File finalApk = new File(dir, UPDATE_APK_NAME);
+                    File etagFile = new File(dir, UPDATE_ETAG_NAME);
+                    if (targetEtag != null && !targetEtag.isEmpty() && targetEtag.equals(readSmallTextFile(etagFile)) && isValidApkFile(finalApk)) {
+                        sDownloading = false;
+                        final File readyApk = finalApk;
+                        activity.runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                try { progressDialog.dismiss(); } catch (Exception ignored) {}
+                                promptOrRunInstall(activity, readyApk);
+                            }
+                        });
+                        return;
                     }
 
-                    final int totalLen = conn.getContentLength();
-                    InputStream in = conn.getInputStream();
+                    URL currentUrl = new URL(APK_DOWNLOAD_URL);
+                    int redirects = 0;
+                    while (redirects < 10) {
+                        conn = (HttpURLConnection) currentUrl.openConnection();
+                        conn.setInstanceFollowRedirects(false);
+                        conn.setConnectTimeout(20000);
+                        conn.setReadTimeout(45000);
+                        conn.setUseCaches(false);
+                        conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Android) Lyxl2VietHoaUpdater/2.0");
 
-                    File cacheDir = activity.getExternalCacheDir();
-                    if (cacheDir == null) cacheDir = activity.getCacheDir();
-                    outFile = new File(cacheDir, "Lyxl2_VietHoa.apk");
-                    if (outFile.exists()) outFile.delete();
+                        int status = conn.getResponseCode();
+                        if (status == HttpURLConnection.HTTP_MOVED_TEMP
+                                || status == HttpURLConnection.HTTP_MOVED_PERM
+                                || status == HttpURLConnection.HTTP_SEE_OTHER
+                                || status == 307
+                                || status == 308) {
+                            String loc = conn.getHeaderField("Location");
+                            conn.disconnect();
+                            if (loc == null || loc.isEmpty()) {
+                                throw new Exception("Thiếu đường dẫn chuyển hướng khi tải APK.");
+                            }
+                            currentUrl = new URL(currentUrl, loc);
+                            redirects++;
+                            continue;
+                        }
+                        if (status != 200) {
+                            conn.disconnect();
+                            throw new Exception("Máy chủ trả về mã lỗi HTTP " + status);
+                        }
+                        break;
+                    }
 
-                    FileOutputStream out = new FileOutputStream(outFile);
+                    long totalLen = -1L;
+                    String clHeader = conn.getHeaderField("Content-Length");
+                    if (clHeader != null && !clHeader.trim().isEmpty()) {
+                        try { totalLen = Long.parseLong(clHeader.trim()); } catch (Exception ignored) {}
+                    }
+                    if (totalLen <= 0) {
+                        totalLen = (long) conn.getContentLength();
+                    }
+
+                    partFile = new File(dir, UPDATE_APK_NAME + ".part");
+                    if (partFile.exists()) partFile.delete();
+                    if (finalApk.exists()) finalApk.delete();
+
+                    in = conn.getInputStream();
+                    out = new FileOutputStream(partFile);
                     byte[] buf = new byte[65536];
                     int read;
-                    long totalRead = 0;
+                    long totalRead = 0L;
+                    int lastProgress = -1;
+                    final long expectedLen = totalLen;
 
                     while ((read = in.read(buf)) != -1) {
                         out.write(buf, 0, read);
                         totalRead += read;
-                        if (totalLen > 0) {
-                            final int progress = (int) ((totalRead * 100) / totalLen);
-                            activity.runOnUiThread(new Runnable() {
-                                @Override
-                                public void run() {
-                                    progressDialog.setProgress(progress);
-                                }
-                            });
+                        if (expectedLen > 0) {
+                            final int progress = (int) ((totalRead * 100L) / expectedLen);
+                            if (progress != lastProgress) {
+                                lastProgress = progress;
+                                final long mbRead = totalRead / (1024L * 1024L);
+                                final long mbTotal = expectedLen / (1024L * 1024L);
+                                activity.runOnUiThread(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        try {
+                                            progressDialog.setProgress(progress);
+                                            progressDialog.setMessage("Đang tải bản Việt hóa: " + mbRead + " / " + mbTotal + " MB (" + progress + "%)");
+                                        } catch (Exception ignored) {}
+                                    }
+                                });
+                            }
                         }
                     }
                     out.flush();
                     out.close();
+                    out = null;
                     in.close();
+                    in = null;
                     conn.disconnect();
+                    conn = null;
 
-                    final File finalOut = outFile;
+                    if (expectedLen > 0 && totalRead != expectedLen) {
+                        throw new Exception("Tải chưa đủ dung lượng (" + (totalRead / 1048576L) + "/" + (expectedLen / 1048576L) + " MB). Mạng bị ngắt giữa chừng, vui lòng bấm Tải lại.");
+                    }
+                    if (!isValidApkFile(partFile)) {
+                        throw new Exception("Tập tin APK tải về bị lỗi hoặc không toàn vẹn. Vui lòng thử tải lại.");
+                    }
+
+                    if (finalApk.exists()) finalApk.delete();
+                    if (!partFile.renameTo(finalApk)) {
+                        throw new Exception("Không thể lưu tập tin cập nhật vào bộ nhớ đệm.");
+                    }
+                    try { finalApk.setReadable(true, false); } catch (Exception ignored) {}
+                    if (targetEtag != null && !targetEtag.isEmpty()) {
+                        writeSmallTextFile(etagFile, targetEtag);
+                    }
+
+                    sDownloading = false;
+                    final File readyApk = finalApk;
                     activity.runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
-                            progressDialog.dismiss();
-                            installApk(activity, finalOut);
+                            try { progressDialog.dismiss(); } catch (Exception ignored) {}
+                            promptOrRunInstall(activity, readyApk);
                         }
                     });
                 } catch (final Exception e) {
+                    sDownloading = false;
+                    if (partFile != null && partFile.exists()) {
+                        try { partFile.delete(); } catch (Exception ignored) {}
+                    }
                     Log.e(TAG, "Loi khi tai APK: " + e.getMessage());
                     activity.runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
-                            progressDialog.dismiss();
+                            try { progressDialog.dismiss(); } catch (Exception ignored) {}
                             AlertDialog.Builder errBuilder = new AlertDialog.Builder(activity);
                             errBuilder.setTitle("Lỗi tải bản cập nhật");
-                            errBuilder.setMessage("Không thể tải bản cập nhật: " + e.getMessage());
-                            errBuilder.setPositiveButton("Đóng", null);
+                            errBuilder.setMessage("Không thể tải hoàn tất bản cập nhật: " + e.getMessage());
+                            errBuilder.setPositiveButton("Thử tải lại", new DialogInterface.OnClickListener() {
+                                @Override
+                                public void onClick(DialogInterface dialog, int which) {
+                                    startDownloadAndInstall(activity, targetEtag);
+                                }
+                            });
+                            errBuilder.setNegativeButton("Đóng", null);
                             errBuilder.show();
                         }
                     });
+                } finally {
+                    if (out != null) { try { out.close(); } catch (Exception ignored) {} }
+                    if (in != null) { try { in.close(); } catch (Exception ignored) {} }
+                    if (conn != null) { try { conn.disconnect(); } catch (Exception ignored) {} }
                 }
             }
         }).start();
     }
 
-    private static void installApk(Activity activity, File apkFile) {
+    private static boolean hasInstallPermission(Activity activity) {
+        if (Build.VERSION.SDK_INT < 26) return true;
         try {
-            Intent intent = new Intent(Intent.ACTION_VIEW);
-            intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            PackageManager pm = activity.getPackageManager();
+            if (pm != null) {
+                return pm.canRequestPackageInstalls();
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Khong kiem tra duoc canRequestPackageInstalls: " + t.getMessage());
+        }
+        return true;
+    }
 
+    private static void openInstallPermissionSettings(final Activity activity, final File apkFile) {
+        try {
+            Intent permIntent = new Intent("android.settings.MANAGE_UNKNOWN_APP_SOURCES", Uri.parse("package:" + activity.getPackageName()));
+            permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            activity.startActivity(permIntent);
+        } catch (Exception e) {
+            try {
+                Intent fallback = new Intent("android.settings.MANAGE_UNKNOWN_APP_SOURCES");
+                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                activity.startActivity(fallback);
+            } catch (Exception ignored) {}
+        }
+        showReadyToInstallDialog(activity, apkFile, "Sau khi bạn bật công tắc 'Cho phép từ nguồn này' cho game, hãy bấm 'Cài đặt ngay' bên dưới (không cần tải lại):");
+    }
+
+    private static void showReadyToInstallDialog(final Activity activity, final File apkFile, String message) {
+        try {
+            AlertDialog.Builder b = new AlertDialog.Builder(activity);
+            b.setTitle("Cài đặt bản cập nhật Việt hóa");
+            b.setMessage(message);
+            b.setCancelable(false);
+            b.setPositiveButton("Cài đặt ngay", new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface dialog, int which) {
+                    promptOrRunInstall(activity, apkFile);
+                }
+            });
+            b.setNegativeButton("Để sau", null);
+            b.show();
+        } catch (Exception e) {
+            Log.e(TAG, "Loi hien hop thoai cai dat: " + e.getMessage());
+        }
+    }
+
+    private static void promptOrRunInstall(final Activity activity, final File apkFile) {
+        if (!isValidApkFile(apkFile)) {
+            startDownloadAndInstall(activity, "");
+            return;
+        }
+        if (!hasInstallPermission(activity)) {
+            AlertDialog.Builder b = new AlertDialog.Builder(activity);
+            b.setTitle("Cần cấp quyền cài đặt cập nhật");
+            b.setMessage("Đã tải xong bản Việt hóa mới! Để Android cho phép cài đặt từ trong game, bạn hãy bấm 'Mở cài đặt', bật 'Cho phép từ nguồn này', rồi bấm Quay lại để cài đặt ngay.");
+            b.setCancelable(false);
+            b.setPositiveButton("Mở cài đặt", new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface dialog, int which) {
+                    openInstallPermissionSettings(activity, apkFile);
+                }
+            });
+            b.setNegativeButton("Để sau", null);
+            b.show();
+            return;
+        }
+        installApk(activity, apkFile);
+    }
+
+    private static void installApk(final Activity activity, final File apkFile) {
+        try {
+            try { apkFile.setReadable(true, false); } catch (Exception ignored) {}
+            String authority = activity.getPackageName() + ".ApolloFileprovider";
             Uri apkUri = null;
+            Throwable lastErr = null;
             try {
                 Class<?> fpClass = Class.forName("android.support.v4.content.FileProvider");
                 java.lang.reflect.Method getUriMethod = fpClass.getMethod("getUriForFile", Context.class, String.class, File.class);
-                apkUri = (Uri) getUriMethod.invoke(null, activity, "com.shouchuang.fairyland.ApolloFileprovider", apkFile);
+                apkUri = (Uri) getUriMethod.invoke(null, activity, authority, apkFile);
             } catch (Throwable t) {
+                lastErr = t;
                 try {
                     Class<?> fpClass = Class.forName("androidx.core.content.FileProvider");
                     java.lang.reflect.Method getUriMethod = fpClass.getMethod("getUriForFile", Context.class, String.class, File.class);
-                    apkUri = (Uri) getUriMethod.invoke(null, activity, "com.shouchuang.fairyland.ApolloFileprovider", apkFile);
+                    apkUri = (Uri) getUriMethod.invoke(null, activity, authority, apkFile);
                 } catch (Throwable t2) {
-                    apkUri = Uri.fromFile(apkFile);
+                    lastErr = t2;
+                    if (Build.VERSION.SDK_INT < 24) {
+                        apkUri = Uri.fromFile(apkFile);
+                    }
                 }
             }
 
+            if (apkUri == null) {
+                String detail = (lastErr != null && lastErr.getCause() != null) ? lastErr.getCause().getMessage() : (lastErr != null ? lastErr.getMessage() : "Không tạo được URI cài đặt");
+                throw new Exception(detail);
+            }
+
+            Intent intent = new Intent(Intent.ACTION_VIEW);
             intent.setDataAndType(apkUri, "application/vnd.android.package-archive");
-            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
             activity.startActivity(intent);
-        } catch (Exception e) {
+
+            showReadyToInstallDialog(activity, apkFile, "Đang mở trình cài đặt của Android. Hãy bấm 'Cập nhật' (hoặc 'Cài đặt')." + (char)10 + (char)10 + "Lưu ý: Nếu Google Play Protect hỏi hoặc chặn, hãy bấm 'Chi tiết thêm -> Vẫn cài đặt'. Nếu bạn lỡ bấm thoát màn hình cài đặt, chạm 'Cài đặt ngay' để mở lại mà không cần tải lại.");
+        } catch (final Exception e) {
             Log.e(TAG, "Loi khi goi trinh cai dat Android: " + e.getMessage());
+            try {
+                AlertDialog.Builder err = new AlertDialog.Builder(activity);
+                err.setTitle("Không mở được trình cài đặt");
+                err.setMessage("Chi tiết lỗi: " + e.getMessage() + (char)10 + (char)10 + "Bạn có thể bấm 'Thử lại' hoặc kiểm tra quyền 'Cài đặt ứng dụng không xác định' của game trong Cài đặt máy.");
+                err.setPositiveButton("Thử lại", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        promptOrRunInstall(activity, apkFile);
+                    }
+                });
+                err.setNegativeButton("Đóng", null);
+                err.show();
+            } catch (Exception ignored) {}
         }
     }
 
@@ -1084,6 +1446,48 @@ def step3_patch_smali(smali_dir):
         with open(main_activity_path, "w", encoding="utf-8") as f:
             f.write(ma_content)
         print("  -> Đã hook MainActivity native UI controls.")
+
+    # 5. Chặn bộ cài APK tiếng Trung gốc (CuIIPSMobile) và chuyển hướng sang bộ cập nhật Việt hóa
+    cu_path = os.path.join(smali_dir, "com", "tencent", "gcloud", "dolphin", "CuIIPSMobile.smali")
+    if os.path.exists(cu_path):
+        with open(cu_path, "r", encoding="utf-8") as f:
+            cu_content = f.read()
+        cu_content = re.sub(
+            r'\.method public installAPK\(Ljava/lang/String;Ljava/lang/Object;\)I[\s\S]*?\.end method',
+            """.method public installAPK(Ljava/lang/String;Ljava/lang/Object;)I
+    .registers 4
+    invoke-static {p1, p2}, Lalps/pysound/VietnameseTranslator;->onChineseUpdaterIntercepted(Ljava/lang/String;Ljava/lang/Object;)I
+    move-result v0
+    return v0
+.end method""",
+            cu_content
+        )
+        cu_content = re.sub(
+            r'\.method public install\(Ljava/lang/String;\)Ljava/lang/String;[\s\S]*?\.end method',
+            """.method public install(Ljava/lang/String;)Ljava/lang/String;
+    .registers 4
+    const/4 v0, 0x0
+    invoke-static {p1, v0}, Lalps/pysound/VietnameseTranslator;->onChineseUpdaterIntercepted(Ljava/lang/String;Ljava/lang/Object;)I
+    const-string v0, ""
+    return-object v0
+.end method""",
+            cu_content
+        )
+        cu_content = re.sub(
+            r'\.method public slientInstall\(Ljava/lang/String;\)Z[\s\S]*?\.end method',
+            """.method public slientInstall(Ljava/lang/String;)Z
+    .registers 4
+    const/4 v0, 0x0
+    invoke-static {p1, v0}, Lalps/pysound/VietnameseTranslator;->onChineseUpdaterIntercepted(Ljava/lang/String;Ljava/lang/Object;)I
+    const/4 v0, 0x0
+    return v0
+.end method""",
+            cu_content
+        )
+        with open(cu_path, "w", encoding="utf-8") as f:
+            f.write(cu_content)
+        print("  -> Đã chặn CuIIPSMobile.installAPK (bộ cài tiếng Trung gốc) sang bộ cập nhật Việt hóa.")
+
     print("  -> Đã hoàn tất can thiệp smali.")
 
 def step4_assemble_dex(smali_dir):
